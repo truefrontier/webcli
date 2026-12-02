@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
 SNIFF_HINT = ("Gemini's API may have changed; run `python -m webcli.core.capture gemini` and fix "
               "webcli/sites/gemini/endpoints.py.")
-SELECTOR_HINT = "Gemini's page may have changed; rerun with --headed and fix gemini_web_cli/selectors.py."
+SELECTOR_HINT = "Gemini's page may have changed; rerun with --headed and fix webcli/sites/gemini/selectors.py."
 CHATS_FIRST_PAGE, CHATS_NEXT_PAGE = 34, 20  # what the web app asks for
 TURNS_PAGE = 10
 MAX_PAGES = 200
@@ -472,25 +472,50 @@ async def _current_model(page: "Page") -> str | None:
     return await text_of(sel.MODEL_BUTTON) or None
 
 
+def _fold(text: str | None) -> str:
+    return " ".join((text or "").casefold().split())
+
+
 def _model_name(name: str) -> str:
     """Menu and picker labels differ by an optional leading version number."""
-    return re.sub(r"^\d+(?:\.\d+)*\s+", "", " ".join(name.casefold().split()))
+    return re.sub(r"^\d+(?:\.\d+)*\s+", "", _fold(name))
+
+
+def _text_aliases(text: str | None) -> list[str]:
+    """Folded label, plus that label with a leading version removed ("4 Neon" -> "neon")."""
+    folded = _fold(text)
+    if not folded:
+        return []
+    stripped = _model_name(folded)
+    return [folded] if stripped == folded else [folded, stripped]
 
 
 def _labelled_row(items: list[dict], label: str | None) -> int | None:
-    """The one row the picker's label names ("Flash" -> "3.8 Flash", not "3.5 Flash-Lite"), else None."""
+    """The one row the picker's label names, else None.
+
+    "Flash" is "3.8 Flash", not "3.5 Flash-Lite". The picker shows the code name ("Neon",
+    "Hydrogen") while the menu title is "Deeper analysis" or "Everyday help" and the description
+    is "4 Neon" or "4 Hydrogen", so a title that doesn't say the code name falls back to the description.
+    """
     if not label:
         return None
-    raw = [" ".join((i["name"] or "").casefold().split()) for i in items]
-    exact = [i for i, name in enumerate(raw) if name == " ".join(label.casefold().split())]
+    raw = [_fold(i["name"]) for i in items]
+    folded = _fold(label)
+    exact = [i for i, name in enumerate(raw) if name == folded]
     if len(exact) == 1:
         return exact[0]
     names = [_model_name(name) for name in raw]
-    key = _model_name(label)
+    key = _model_name(folded)
     for test in (lambda n: n == key, lambda n: n.endswith(" " + key), lambda n: key in n, lambda n: n in key):
         hits = [n for n, name in enumerate(names) if name and test(name)]
         if len(hits) == 1:
             return hits[0]
+    for probe in (folded, key):
+        hits = [n for n, item in enumerate(items) if probe in _text_aliases(item.get("description"))]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            return None
     return None
 
 
@@ -513,16 +538,25 @@ async def models(*, headed: bool = False) -> list[dict]:
 
 
 def match_model(items: list[dict], wanted: str) -> int:
-    """Index of the menu item `wanted` names: exact (case-insensitive) first, then a unique substring."""
-    names = [" ".join((i["name"] or "").casefold().split()) for i in items]
-    key = " ".join(wanted.casefold().split())
-    exact = [n for n, name in enumerate(names) if name == key]
+    """Index of the menu item `wanted` names.
+
+    Exact title, then a title with a leading version removed ("3.8 Flash", not "3.5 Flash-Lite"),
+    then those same comparisons against the description ("Neon" and "4 Neon" select "Deeper analysis"),
+    then a unique title substring.
+    """
+    names = [_fold(i["name"]) for i in items]
+    key = _fold(wanted)
+    bare = _model_name(key)
     normalized = [_model_name(name) for name in names]
-    hits = exact
+    hits = [n for n, name in enumerate(names) if name == key]
     if not hits:
-        hits = [n for n, name in enumerate(normalized) if name == _model_name(key)]
+        hits = [n for n, name in enumerate(normalized) if name == bare]
     if not hits:
-        hits = [n for n, name in enumerate(normalized) if _model_name(key) in name]
+        hits = [n for n, item in enumerate(items) if key in _text_aliases(item.get("description"))]
+    if not hits:
+        hits = [n for n, item in enumerate(items) if bare in _text_aliases(item.get("description"))]
+    if not hits:
+        hits = [n for n, name in enumerate(normalized) if bare in name]
     if len(hits) == 1:
         return hits[0]
     available = ", ".join(i["name"] for i in items if i["name"]) or "none"

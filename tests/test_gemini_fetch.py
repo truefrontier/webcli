@@ -59,12 +59,13 @@ class Locator:
                 page.dead_levels -= 1
             else:
                 page.thinking = fetch.THINKING_LEVELS[self.index]
-        elif self.index is not None:  # a model row: the picker shows its short name ("3.5 Flash-Lite" -> "Flash-Lite")
+        elif self.index is not None:  # a model row: the picker shows its short name ("3.5 Flash-Lite" -> "Flash-Lite",
+                                       # or the description's code name, "4 Neon" -> "Neon")
             page.menu_open = False
             if page.dead_picks:
                 page.dead_picks -= 1
             else:
-                page.texts[sel.MODEL_BUTTON_LABEL] = page.menu[self.index]["name"].split()[-1]
+                page.texts[sel.MODEL_BUTTON_LABEL] = picker_label(page.menu[self.index])
 
     async def inner_text(self, **kwargs):
         return self.page.texts.get(self.selector, "")
@@ -839,6 +840,111 @@ def test_version_alias_does_not_silently_pick_ambiguous_models():
     with pytest.raises(fetch.NotFound, match='more than one'):
         fetch.match_model([{'name': '4 Argon'}, {'name': '5 Argon'}], 'Argon')
     assert fetch.match_model([{'name': '4 Argon'}, {'name': '5 Argon'}], '4 Argon') == 0
+
+
+# Gemini's menu titles are "Auto", "Everyday help", and "Deeper analysis". The code names the picker
+# button shows ("Hydrogen", "Neon") live in the description ("4 Hydrogen", "4 Neon").
+CODE_MENU = [
+    {"name": "Auto", "description": "Adapts to your task"},
+    {"name": "Everyday help", "description": "4 Hydrogen"},
+    {"name": "Deeper analysis", "description": "4 Neon"},
+]
+
+
+def picker_label(item: dict) -> str:
+    """What the mode button shows after a row is chosen.
+
+    A title's last word ("3.5 Flash-Lite" -> "Flash-Lite"), or the code name when that lives only in
+    the description ("Deeper analysis" / "4 Neon" -> "Neon").
+    """
+    name = " ".join((item.get("name") or "").split())
+    description = " ".join((item.get("description") or "").split())
+    bare = fetch._model_name(description)
+    if bare and " " not in bare and bare != fetch._model_name(name) and description.casefold().endswith(bare):
+        return description[-len(bare):]
+    return name.split()[-1]
+
+
+@pytest.mark.parametrize("wanted", ["Neon", "neon", "4 Neon", "Deeper analysis"])
+def test_match_model_neon_code_name(wanted):
+    assert fetch.match_model(CODE_MENU, wanted) == 2
+
+
+@pytest.mark.parametrize("wanted", ["Hydrogen", "hydrogen", "4 Hydrogen", "Everyday help"])
+def test_match_model_hydrogen_code_name(wanted):
+    assert fetch.match_model(CODE_MENU, wanted) == 1
+
+
+def test_labelled_row_maps_picker_code_names():
+    assert fetch._labelled_row(CODE_MENU, "Neon") == 2
+    assert fetch._labelled_row(CODE_MENU, "Hydrogen") == 1
+    # The sentence under Auto is not a model name, and a title substring still wins on its own.
+    assert fetch._labelled_row(CODE_MENU, "task") is None
+    assert fetch._labelled_row(CODE_MENU, "help") == 1
+    with pytest.raises(fetch.NotFound, match="Available: Auto, Everyday help, Deeper analysis"):
+        fetch.match_model(CODE_MENU, "task")
+
+
+def test_code_name_on_the_picker_is_the_row_that_was_requested():
+    # _pick_model waits until the button's label maps back to the row match_model chose.
+    for wanted, shown in (("Neon", "Neon"), ("4 Neon", "Neon"), ("Deeper analysis", "Neon"),
+                          ("Hydrogen", "Hydrogen"), ("Everyday help", "Hydrogen")):
+        index = fetch.match_model(CODE_MENU, wanted)
+        assert fetch._labelled_row(CODE_MENU, shown) == index
+
+
+def test_row_without_description_still_matches_and_flash_names_still_work():
+    items = [
+        {"name": "Auto", "description": None},
+        {"name": "Everyday help"},  # description key absent
+        {"name": "Deeper analysis", "description": "4 Neon"},
+        {"name": "3.8 Flash", "description": None},
+        {"name": "3.5 Flash-Lite"},
+    ]
+    assert fetch.match_model(items, "Auto") == 0
+    assert fetch.match_model(items, "Everyday help") == 1
+    assert fetch.match_model(items, "Neon") == 2
+    assert fetch.match_model(items, "neon") == 2
+    assert fetch.match_model(items, "4 Neon") == 2
+    assert fetch.match_model(items, "flash") == 3  # normalized exact beats Flash-Lite
+    assert fetch.match_model(items, "Flash-Lite") == 4
+    assert fetch.match_model(items, "lite") == 4
+    assert fetch._labelled_row(items, "Neon") == 2
+    assert fetch._labelled_row(items, "Flash") == 3
+    assert fetch._labelled_row(items, "Flash-Lite") == 4
+    assert fetch._labelled_row(items, "Lite") == 4
+    assert fetch._labelled_row(items, None) is None
+
+
+def test_description_version_disambiguates_shared_code_names():
+    items = [
+        {"name": "Everyday help", "description": "4 Neon"},
+        {"name": "Deeper analysis", "description": "5 Neon"},
+    ]
+    with pytest.raises(fetch.NotFound, match="more than one"):
+        fetch.match_model(items, "Neon")
+    assert fetch.match_model(items, "4 Neon") == 0
+    assert fetch.match_model(items, "5 Neon") == 1
+    assert fetch._labelled_row(items, "Neon") is None
+    assert fetch._labelled_row(items, "4 Neon") == 0
+    assert fetch._labelled_row(items, "5 Neon") == 1
+
+
+def test_selector_hint_points_at_this_package():
+    assert fetch.SELECTOR_HINT.endswith("webcli/sites/gemini/selectors.py.")
+    assert "gemini_web_cli" not in fetch.SELECTOR_HINT
+
+
+def test_pick_model_accepts_the_code_name_the_button_shows(page):
+    menu = [{**row, "current": i == 0, "disabled": False} for i, row in enumerate(CODE_MENU)]
+    fake = page(menu=menu)
+    fake.texts[sel.MODEL_BUTTON_LABEL] = "Auto"
+    assert run(fetch._pick_model(fake, "Neon")) == "Neon"
+    assert run(fetch._pick_model(fake, "Deeper analysis")) == "Neon"
+    fake = page(menu=menu)
+    fake.texts[sel.MODEL_BUTTON_LABEL] = "Auto"
+    assert run(fetch._pick_model(fake, "Hydrogen")) == "Hydrogen"
+    assert run(fetch._pick_model(fake, "Everyday help")) == "Hydrogen"
 
 
 @pytest.mark.parametrize(('state', 'before', 'fresh'), [
