@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import threading
+import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +45,11 @@ CHAT_COMPACT = ("id", "title", "updated")
 MODEL_FIELDS = ("name", "description", "current")
 MODEL_COMPACT = ("name", "current")
 TEXT_TIMEOUT, IMAGE_TIMEOUT, CANVAS_TIMEOUT = 150, 300, 300  # --timeout defaults: images and docs take minutes
+THINKING_TIMEOUT = 1800  # Neon / "Deeper analysis" / --thinking high: a chapter review can think for many minutes
+HEARTBEAT_SECONDS = 15  # stderr note while ask/-p is in flight, so a long wait doesn't look stuck
 IMAGE_MODEL = re.compile(r"argon|nano.?banana|imagen|\bimage", re.IGNORECASE)  # "4 Argon" is Nano Banana
+# The picker shows the code name ("Neon", "4 Neon"); the menu title is "Deeper analysis".
+DEEP_MODEL = re.compile(r"\bneon\b|deeper\s+analysis", re.IGNORECASE)
 # Gemini web's upload limits, from https://support.google.com/gemini/answer/14903178 ("Up to 10 files ... in the
 # same prompt", "Each video can be up to 2 GB", "All other supported file types can be up to 100 MB", a ZIP "Can
 # contain up to 10 files" and "Can't include video or audio files"). Checked live 2026-10-18: an 11th file gets
@@ -115,7 +122,16 @@ AGENT_NOTES = [
      "the chat's transcript; when it can't be read, from the chips themselves (web title/url null). --no-footnotes "
      "(ask, -p) drops the marks and the block; citations stays. `chats show` footnotes cited messages too."),
     (f"--timeout defaults to {TEXT_TIMEOUT}s, {IMAGE_TIMEOUT}s with --image-out or an image --model "
-     f"(Argon, Nano Banana, Imagen), or {CANVAS_TIMEOUT}s with --canvas."),
+     f"(Argon, Nano Banana, Imagen), {CANVAS_TIMEOUT}s with --canvas, and {THINKING_TIMEOUT}s when --model is "
+     f"Neon or \"Deeper analysis\" (any version, such as \"4 Neon\") or --thinking is high. An explicit "
+     f"--timeout (a positive number of seconds) always wins. Fast, Hydrogen, Everyday help, and --thinking low or "
+     f"medium stay at {TEXT_TIMEOUT}s, or the image or canvas default. The prompt has to leave within "
+     f"{fetch.SEND_SECONDS}s of send. After that, Gemini may use the rest of --timeout to start and finish "
+     f"the answer, including a long Neon think."),
+    (f"While `ask` or `-p` runs, stderr gets a note about every {HEARTBEAT_SECONDS}s: "
+     f"`waiting for the final answer (45s / 1800s)` (seconds elapsed / the timeout). `-q` suppresses it. "
+     f"The note is also omitted when errors are JSON (stderr is not a terminal, or LLMCLI_FORMAT=json), so a "
+     f"JSON error stays one object. It never includes the prompt or the answer."),
 ]
 
 group = llm.site_group(SITE, "Gemini web CLI (unofficial; not Google's `gemini` CLI). Identity google:default.")
@@ -147,13 +163,41 @@ def _need_session() -> None:
         die(f"No session yet for {llm.identity().id}.", EXIT_AUTH, hint=llm.login_hint(SITE))
 
 
+@contextmanager
+def _heartbeat(timeout: float, quiet: bool):
+    """A stderr note every HEARTBEAT_SECONDS until the ask returns.
+
+    `-q` suppresses it, and so does JSON-error mode (stderr is not a terminal, or LLMCLI_FORMAT=json). The
+    line is only the wait clock. It does not include the prompt or the answer.
+    """
+    if quiet or output.json_errors():
+        yield
+        return
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def beat() -> None:
+        while not stop.wait(HEARTBEAT_SECONDS):
+            elapsed = max(1, round(time.monotonic() - started))
+            note(f"waiting for the final answer ({elapsed}s / {timeout:g}s)", quiet=False)
+
+    thread = threading.Thread(target=beat, name="gemini-ask-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
 def _ask(prompt: str, chat_id: str | None, *, image_out: Path | None = None, canvas_out: Path | None = None,
-         model: str | None = None, **kwargs) -> dict:
+         model: str | None = None, quiet: bool = False, **kwargs) -> dict:
     """fetch.ask (saving the reply's images under image_out and its Canvas doc to canvas_out), then remember its
     chat for `-p -c`."""
     _need_session()
     fmt = images.wanted_format(image_out) if image_out else None
-    result = _call("ask", prompt, chat_id=chat_id, model=model, image_format=fmt, **kwargs)
+    with _heartbeat(kwargs["timeout"], quiet):
+        result = _call("ask", prompt, chat_id=chat_id, model=model, image_format=fmt, **kwargs)
     chat = result["chatId"]
     _write(llm.last_chat_file(SITE), f"{chat}\n" if chat else None, chat)  # None clears it: -c can't use an older chat
     _save_images(result, image_out, prompt)
@@ -248,11 +292,14 @@ def _check_zip(name: str) -> None:
         raise click.BadParameter(f"{name} holds {media}; Gemini takes no audio or video inside a ZIP.")
 
 
-def _timeout(timeout: int | None, model: str | None, image_out: Path | None, canvas: bool = False) -> int:
-    """An explicit --timeout, else IMAGE_TIMEOUT for --image-out or an image model, CANVAS_TIMEOUT for --canvas,
-    else TEXT_TIMEOUT."""
+def _timeout(timeout: int | None, model: str | None, image_out: Path | None, canvas: bool = False,
+             thinking: str | None = None) -> int:
+    """An explicit --timeout wins. Neon / "Deeper analysis" or --thinking high uses THINKING_TIMEOUT.
+    Otherwise IMAGE_TIMEOUT for --image-out or an image model, CANVAS_TIMEOUT for --canvas, else TEXT_TIMEOUT."""
     if timeout is not None:
         return timeout
+    if thinking == "high" or (model and DEEP_MODEL.search(model)):
+        return THINKING_TIMEOUT
     if image_out or (model and IMAGE_MODEL.search(model)):
         return IMAGE_TIMEOUT
     return CANVAS_TIMEOUT if canvas else TEXT_TIMEOUT
@@ -334,15 +381,17 @@ no_footnotes_option = click.option(
     help="Drop the [^n] marks and the footnote block from a cited answer (JSON citations still lists the sources).")
 timeout_option = click.option(
     "--timeout", default=None, type=click.IntRange(min=1),
-    help=f"Total seconds for setup, sending, the final answer, and image downloads "
+    help=f"Total seconds for setup, sending, waiting for the answer to start and finish, and image downloads "
          f"(default {TEXT_TIMEOUT}; {IMAGE_TIMEOUT} with --image-out or an image --model such as Argon; "
-         f"{CANVAS_TIMEOUT} with --canvas).")
+         f"{CANVAS_TIMEOUT} with --canvas; {THINKING_TIMEOUT} for Neon, \"Deeper analysis\", or --thinking high). "
+         f"An explicit value always wins.")
 thinking_option = click.option(
     "--thinking", type=click.Choice([*fetch.THINKING_LEVELS, *(level[0] for level in fetch.THINKING_LEVELS)],
                                     case_sensitive=False),
     default=None, callback=_thinking_arg,
     help="Pick this Thinking level in Gemini's model menu first (low/medium/high or l/m/h). "
-         "Default: leave Gemini's level alone.")
+         "Default: leave Gemini's level alone. high waits up to "
+         f"{THINKING_TIMEOUT}s unless --timeout is set.")
 headed_option = click.option("--headed", is_flag=True, help="Show the Chrome window (the one visible mode).")
 
 
@@ -387,8 +436,8 @@ def ask_cmd(prompt, model, thinking, new, chat_id, files, image_out, canvas, can
         die("Use --new or --chat, not both.", EXIT_USAGE)
     canvas = _canvas(canvas, canvas_out, image_out)
     result = _ask(prompt, chat_id, image_out=image_out, canvas_out=canvas_out, model=model, thinking=thinking,
-                  files=files, timeout=_timeout(timeout, model, image_out, canvas), headed=headed, canvas=canvas,
-                  footnotes=not no_footnotes)
+                  files=files, timeout=_timeout(timeout, model, image_out, canvas, thinking), headed=headed,
+                  canvas=canvas, footnotes=not no_footnotes, quiet=quiet)
     failed = _error_reply(result, want_images=image_out is not None, want_canvas=canvas)
     if resolve_format(fmt, human="text") == "json":
         emit_json(result)
@@ -419,7 +468,8 @@ def ask_cmd(prompt, model, thinking, new, chat_id, files, image_out, canvas, can
 @llm.prompt_file_option
 @llm.output_file_option
 @llm.output_format_option
-@click.option("--quiet", "-q", is_flag=True, help="No `chat: <id>` line on stderr.")
+@click.option("--quiet", "-q", is_flag=True,
+              help="No `chat: <id>` line and no waiting notes on stderr.")
 def print_cmd(words, chat_id, resume, model, thinking, files, image_out, canvas, canvas_out, no_footnotes, timeout,
               prompt_file, output_file, output_format, quiet) -> None:
     """Print mode (or --print), like `claude -p`: send PROMPT (words, `-`/none for stdin) and print only the answer."""
@@ -430,7 +480,8 @@ def print_cmd(words, chat_id, resume, model, thinking, files, image_out, canvas,
     prompt = llm.print_prompt(words, prompt_file)
     result = _ask(prompt, llm.read_last_chat(SITE, clean_chat_id) if resume else chat_id, image_out=image_out,
                   canvas_out=canvas_out, model=model, thinking=thinking, files=files,
-                  timeout=_timeout(timeout, model, image_out, canvas), canvas=canvas, footnotes=not no_footnotes)
+                  timeout=_timeout(timeout, model, image_out, canvas, thinking), canvas=canvas,
+                  footnotes=not no_footnotes, quiet=quiet)
     failed = _error_reply(result, want_images=image_out is not None, want_canvas=canvas)
     if output_format == "json" or not failed:  # Gemini's error message isn't printed as if it were the answer
         out = (json.dumps(result, separators=(",", ":")) if output_format == "json" else _reply_text(result)) + "\n"

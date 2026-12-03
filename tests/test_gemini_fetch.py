@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -745,14 +746,44 @@ def test_ask_rejects_an_answer_without_a_completion_marker(page):
 
 
 def test_ask_never_says_never_sent_once_the_request_left(page, monkeypatch):
+    """Headers that never arrive wait out --timeout, not SEND_SECONDS, and still say the prompt was sent."""
     class Sent:
         url, method = Response.url, "POST"
 
     fake = page(answers=None)
     monkeypatch.setattr(Locator, "click", _after_send(fake, lambda f: f.context.handlers["request"](Sent())))
-    with pytest.raises(RuntimeError, match="didn't start answering.*was sent") as caught:
-        run(fetch.ask("hi"))
-    assert "never sent" not in str(caught.value)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"Timed out after 1s while waiting for the final answer.*was sent") as caught:
+        run(fetch.ask("hi", timeout=1))
+    assert time.monotonic() - started >= fetch.SEND_SECONDS
+    message = str(caught.value)
+    assert "never sent" not in message
+    assert "didn't start answering within" not in message
+
+
+def test_stream_headers_may_arrive_after_send_seconds(page):
+    """The prompt leaves immediately. StreamGenerate headers after SEND_SECONDS, and before --timeout, succeed."""
+    fake = page(answers=body("stream_generate.txt"))
+    delay = fetch.SEND_SECONDS + 0.4
+
+    def submit():
+        fake.sent = True
+        fake.response = Response(fake.answers)
+        fake.context.handlers["request"](Response.request)
+
+        async def headers_later():
+            await asyncio.sleep(delay)
+            handler = fake.context.handlers.get("response")
+            if handler:
+                handler(fake.response)
+
+        fake.pending = asyncio.get_running_loop().create_task(headers_later())
+
+    fake.submit = submit
+    started = time.monotonic()
+    result = run(fetch.ask("What is 2+2?", timeout=3))
+    assert time.monotonic() - started >= delay
+    assert result["answer"].startswith("Two plus two is **4**")
 
 
 def test_ask_over_the_webchannel_reads_the_answer_off_the_page(page):
