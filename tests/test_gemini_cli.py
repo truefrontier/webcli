@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import signal
 import zipfile
 
@@ -608,17 +609,77 @@ def test_image_out_usage_errors_exit_2_before_sending(monkeypatch, args):
 @pytest.mark.parametrize(("args", "timeout"), [
     ((), 150),
     (("--model", "3.8 Flash"), 150),
+    (("--model", "Fast"), 150),
+    (("--model", "Everyday help"), 150),
+    (("--model", "Hydrogen"), 150),
+    (("--model", "4 Hydrogen"), 150),
+    (("--thinking", "low"), 150),
+    (("--thinking", "medium"), 150),
+    (("--thinking", "m"), 150),
     (("--model", "Argon"), 300),
     (("--model", "4 argon"), 300),
     (("--model", "Nano Banana"), 300),
     (("--model", "Argon", "--timeout", "45"), 45),  # an explicit --timeout always wins
     (("--timeout", "999"), 999),
+    (("--model", "Neon"), 1800),
+    (("--model", "neon"), 1800),
+    (("--model", "4 Neon"), 1800),
+    (("--model", "5 Neon"), 1800),
+    (("--model", "Deeper analysis"), 1800),
+    (("--model", "deeper   analysis"), 1800),
+    (("--thinking", "high"), 1800),
+    (("--thinking", "h"), 1800),
+    (("--thinking", "H"), 1800),
+    (("--model", "Fast", "--thinking", "high"), 1800),
+    (("--model", "Neon", "--thinking", "low"), 1800),  # the deep model still lengthens the wait
+    (("--model", "Neon", "--timeout", "90"), 90),
+    (("--thinking", "high", "--timeout", "20"), 20),
+    (("--model", "Argon", "--thinking", "high"), 1800),  # thinking high outlasts the image default
 ])
 def test_timeout_defaults_to_longer_for_image_models(monkeypatch, args, timeout):
     calls = stub(monkeypatch, "ask", ANSWER)
     assert run("ask", "q", *args).exit_code == 0
     assert run("-p", *args, "q").exit_code == 0
     assert [c[1]["timeout"] for c in calls] == [timeout, timeout]
+
+
+def test_agent_help_documents_long_thinking_timeouts_and_the_heartbeat():
+    ref = json.loads(run("agent-help", "--format", "json").stdout)
+    notes = "\n".join(ref["notes"])
+    assert "1800" in notes and "Neon" in notes and "Deeper analysis" in notes
+    assert "--thinking is high" in notes
+    assert "waiting for the final answer (45s / 1800s)" in notes
+    assert "`-q` suppresses it" in notes
+    timeout_help = next(o["help"] for c in ref["commands"] if c["name"] == "ask"
+                        for o in c["options"] if "--timeout" in o["flags"])
+    assert "1800" in timeout_help and "150" in timeout_help and "Neon" in timeout_help
+    quiet = next(o["help"] for c in ref["commands"] if c["name"] == "-p"
+                 for o in c["options"] if o["flags"] == ["--quiet", "-q"])
+    assert "waiting notes" in quiet
+
+
+def test_heartbeat_names_the_wait_and_leaves_the_prompt_out(monkeypatch):
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.35)
+        return copy.deepcopy(ANSWER)
+
+    monkeypatch.setattr(cli.fetch, "ask", slow)
+    monkeypatch.setattr(cli, "HEARTBEAT_SECONDS", 0.1)
+    monkeypatch.setattr(cli.output, "json_errors", lambda: False)
+    prompt = "secret-chapter-prompt"
+    result = run("ask", prompt, "--model", "Neon", "--format", "text")
+    assert result.exit_code == 0, result.stderr
+    assert re.search(r"waiting for the final answer \(\d+s / 1800s\)", result.stderr)
+    assert prompt not in result.stderr
+    assert ANSWER["answer"] not in result.stderr
+    quiet = run("-p", "-q", "--thinking", "high", prompt)
+    assert quiet.exit_code == 0, quiet.stderr
+    assert "waiting for the final answer" not in quiet.stderr
+    assert prompt not in quiet.stderr
+    monkeypatch.setattr(cli.output, "json_errors", lambda: True)
+    silent = run("ask", prompt, "--thinking", "high", "--format", "json")
+    assert silent.exit_code == 0, silent.stderr
+    assert "waiting for the final answer" not in silent.stderr
 
 
 def test_agent_help_documents_image_out(monkeypatch):
@@ -711,6 +772,9 @@ def test_canvas_json_has_the_doc(monkeypatch):
         assert json.loads(result.stdout)["canvas"] == {"title": "Rain Probe", "markdown": CANVAS_MD,
                                                        "chars": len(CANVAS_MD), "path": None}
     assert [(c[1]["canvas"], c[1]["timeout"]) for c in calls] == [(True, 300), (True, 300)]
+    assert run("ask", "q", "--canvas", "--model", "Neon", "--format", "json").exit_code == 0
+    assert run("-p", "--canvas", "--thinking", "high", "--output-format", "json", "q").exit_code == 0
+    assert [(c[1]["canvas"], c[1]["timeout"]) for c in calls][-2:] == [(True, 1800), (True, 1800)]
     assert run("-p", "--canvas", "q").stdout == f"Here is your scene.\n{CANVAS_MD}\n"  # nothing saved: the markdown
 
 

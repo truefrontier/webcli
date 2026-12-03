@@ -51,7 +51,8 @@ TURNS_PAGE = 10
 MAX_PAGES = 200
 STABLE_SECONDS = 1.5  # quiet period after an explicit DOM completion marker and no visible stop control
 SETTLE_SECONDS = 1.0  # --chat: the history counts as rendered once the response count holds this long
-SEND_SECONDS = 60  # after the click: no sign of the prompt leaving by then means it was never sent
+SEND_SECONDS = 60  # after the click: no sign of the prompt leaving by then means it was never sent.
+# This does not cap the answer. StreamGenerate may take until the ask's --timeout to send its response headers.
 MENU_SECONDS = 30  # opening the model menu, retries included
 MENU_CLICKS = 3
 MENU_OPEN_MS = 4_000  # a click whose menu rows haven't shown by then gets Escape and another click
@@ -918,15 +919,19 @@ async def _stream_end(response: "Response", failed: asyncio.Future, seconds: flo
 NO_STREAM = {"chatId": None, "answer": None, "refs": [], "images": 0, "done": False, "error": None}
 
 
-async def _streamed(streamed: asyncio.Future, failed: asyncio.Future, send_deadline: float, deadline: float) -> dict:
-    """parse.generate of the StreamGenerate answer once its body has finished; NO_STREAM if unreadable."""
+async def _streamed(streamed: asyncio.Future, failed: asyncio.Future, deadline: float) -> dict:
+    """parse.generate of the StreamGenerate answer once its body has finished; NO_STREAM if unreadable.
+
+    Headers may arrive any time before `deadline` (the overall ask deadline). SEND_SECONDS bounds only
+    whether the prompt left, not this wait.
+    """
     loop = asyncio.get_running_loop()
-    done, _ = await asyncio.wait({streamed, failed}, timeout=max(0.0, send_deadline - loop.time()),
+    done, _ = await asyncio.wait({streamed, failed}, timeout=max(0.0, deadline - loop.time()),
                                  return_when=asyncio.FIRST_COMPLETED)
     if streamed not in done:
         if failed in done:
             raise RuntimeError(f"Gemini's answer stream broke ({failed.result()}). {SENT_HINT}")
-        raise RuntimeError(f"Gemini didn't start answering within {SEND_SECONDS:g}s. {SENT_HINT}")
+        raise RuntimeError(f"Gemini didn't start answering before the deadline (raise --timeout). {SENT_HINT}")
     response = streamed.result()
     await _stream_end(response, failed, max(1.0, deadline - loop.time()))
     if not 200 <= response.status < 300:
@@ -965,8 +970,9 @@ async def _ask_impl(prompt: str, *, model: str | None = None, thinking: str | No
 
     The prompt counts as sent when, within SEND_SECONDS of the click, a StreamGenerate or
     processSession request goes out, the URL moves to a new /app/<id>, or a new model-response
-    appears. A StreamGenerate answer is parsed off the network; otherwise the answer is the new
-    model-response's text once it stops changing, and the chat id comes from the /app/<id> URL.
+    appears. SEND_SECONDS does not limit the answer: a StreamGenerate response may start any time
+    before the overall deadline, and is then parsed off the network. Otherwise the answer is the
+    new model-response's text once it stops changing, and the chat id comes from the /app/<id> URL.
     """
     progress = progress if progress is not None else {}
     loop = asyncio.get_running_loop()
@@ -1035,8 +1041,9 @@ async def _ask_impl(prompt: str, *, model: str | None = None, thinking: str | No
             raise RuntimeError(f"Gemini never sent the prompt (no new response within {SEND_SECONDS:g}s).{detail} "
                                f"{SELECTOR_HINT}")
         progress["stage"] = "waiting for the final answer"
-        result = await _watch_limit(page, _streamed(streamed, failed, send_deadline, deadline), sent=True) if "StreamGenerate" in outbound \
-            else dict(NO_STREAM)
+        # StreamGenerate headers wait out the ask deadline. send_deadline was only "did the prompt leave?"
+        result = await _watch_limit(page, _streamed(streamed, failed, deadline), sent=True) \
+            if "StreamGenerate" in outbound else dict(NO_STREAM)
         await _check_limit(page, sent=True)
         # A streamed answer is complete on its own, unless it made images or images are wanted: those are
         # counted on the page once they render, --image-out or not.
